@@ -1,0 +1,16 @@
+{
+  "name": "copilot",
+  "module": "index.ts",
+  "type": "module",
+  "devDependencies": {
+    "@types/bun": "latest"
+  },
+  "peerDependencies": {
+    "typescript": "^5"
+  },
+  "dependencies": {
+    "eventsource-parser": "^3.0.6",
+    "neverthrow": "^8.2.0",
+    "zod": "^4.1.13"
+  }
+}

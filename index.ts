@@ -1,0 +1,199 @@
+import { z } from "zod/v4";
+import {
+  ApiToken,
+  ApiTokenResponse,
+  Model,
+  ModelSchema,
+  Request,
+  ResponseEvent,
+} from "./types";
+import { err, ResultAsync } from "neverthrow";
+import { parseChunkedStream } from "./utils";
+
+class CopilotChatConfiguration {
+  readonly enterprise_uri: string | undefined = undefined;
+  customFetch: typeof fetch;
+
+  constructor(
+    enterprise_uri: string | undefined = undefined,
+    customFetch: typeof fetch | undefined = undefined,
+  ) {
+    this.enterprise_uri = enterprise_uri;
+    this.customFetch = customFetch ?? fetch;
+  }
+  token_url(): string {
+    if (this.enterprise_uri) {
+      const domain = CopilotChatConfiguration.parse_domain(this.enterprise_uri);
+      return `https://api.${domain}/copilot_internal/v2/token`;
+    } else {
+      return "https://api.github.com/copilot_internal/v2/token";
+    }
+  }
+
+  oauth_domain(): string {
+    if (this.enterprise_uri) {
+      return CopilotChatConfiguration.parse_domain(this.enterprise_uri);
+    } else {
+      return "github.com";
+    }
+  }
+
+  chat_completions_url_from_endpoint(endpoint: string): string {
+    return `${endpoint}/chat/completions`;
+  }
+
+  responses_url_from_endpoint(endpoint: string): string {
+    return `${endpoint}/responses`;
+  }
+
+  models_url_from_endpoint(endpoint: string): string {
+    return `${endpoint}/models`;
+  }
+
+  private static parse_domain(enterprise_uri: string): string {
+    const uri = enterprise_uri.replace(/\/$/, "");
+
+    if (uri.startsWith("https://")) {
+      const domain = uri.slice(8);
+      return domain.split("/")[0] ?? domain;
+    } else if (uri.startsWith("http://")) {
+      const domain = uri.slice(7);
+      return domain.split("/")[0] ?? domain;
+    } else {
+      return uri.split("/")[0] ?? uri;
+    }
+  }
+}
+
+class Copilot {
+  oauth_token: string | undefined;
+  api_token: z.infer<typeof ApiToken> | undefined;
+  configuration: CopilotChatConfiguration = new CopilotChatConfiguration();
+  models: z.infer<typeof Model>[] | undefined;
+
+  /**
+   * Fetch models from Copilot, store available chat models in `this.models` and return them.
+   */
+  async refresh_models() {
+    const api_token = await this.get_api_token();
+    const models_url = this.configuration.models_url_from_endpoint(
+      api_token.api_endpoint,
+    );
+
+    const res = await this.configuration.customFetch(models_url, {
+      method: "GET",
+      headers: {
+        Authorization: `Bearer ${api_token.api_key}`,
+        "Content-Type": "application/json",
+        "Copilot-Integration-Id": "vscode-chat",
+        "Editor-Version": "vscode/1.103.2",
+        "x-github-api-version": "2025-05-01",
+      },
+    });
+    const all_models = ModelSchema.parse(await res.json()).data;
+
+    let chat_models: z.infer<typeof Model>[] = all_models.filter(
+      (model) =>
+        model.model_picker_enabled &&
+        model.capabilities.type === "chat" &&
+        (model.policy === undefined || model.policy.state === "enabled"),
+    );
+    const seen = new Set<string>();
+    chat_models = chat_models.filter((model) => {
+      if (!seen.has(model.capabilities.family)) {
+        seen.add(model.id);
+        return true;
+      }
+      return false;
+    });
+
+    // Sort models so that the default chat model (is_chat_default) comes first
+    chat_models.sort((a, b) => {
+      if (a.is_chat_default && !b.is_chat_default) return -1;
+      if (!a.is_chat_default && b.is_chat_default) return 1;
+      return 0;
+    });
+
+    this.models = chat_models;
+    return this.models;
+  }
+
+  /**
+   * Request a new API token from Copilot.
+   */
+  async request_api_token() {
+    if (!this.oauth_token) {
+      throw new Error(
+        "OAuth token is missing while updating Copilot Chat models",
+      );
+    }
+    const token_url = this.configuration.token_url();
+    const res = await this.configuration.customFetch(token_url, {
+      method: "GET",
+      headers: {
+        Authorization: `token ${this.oauth_token}`,
+        Accept: "application/json",
+      },
+    });
+    const data = ApiTokenResponse.parse(await res.json());
+    const expires_at = new Date(data.expires_at * 1000);
+    return {
+      expires_at,
+      api_key: data.token,
+      api_endpoint: data.endpoints.api,
+    } as z.infer<typeof ApiToken>;
+  }
+
+  /**
+   * Get the cached API token if it hasn't expired, or request and return a new one if it has.
+   */
+  async get_api_token() {
+    if (!this.api_token || Date.now() > this.api_token.expires_at.getTime()) {
+      this.api_token = await this.request_api_token();
+    }
+    return this.api_token;
+  }
+
+  /**
+   * Stream a model using the /chat/completions endpoint.
+   */
+  async stream_completion(
+    request: z.infer<typeof Request>,
+    is_user_initiated: boolean,
+    abortSignal: AbortSignal | undefined = undefined,
+  ): Promise<ReadableStream<z.infer<typeof ResponseEvent>>> {
+    const api_token = await this.get_api_token();
+    const api_url = this.configuration.chat_completions_url_from_endpoint(api_token.api_endpoint);
+
+    const is_vision_request = request.messages.map(
+      message => {
+        const content = message.content;
+        if (typeof content === "string") return false;
+        return content.map(msg => msg.type === "image_url").includes(true);
+      }
+    ).includes(true);
+    const request_initiator = is_user_initiated ? "user" : "agent";
+    const headers: Record<string, string> = {
+      "Editor-Version": "Zed/0.216.0",
+      "Authorization": `Bearer ${api_token.api_key}`,
+      "Content-Type": "application/json",
+      "Copilot-Integration-Id": "vscode-chat",
+      "X-Initiator": request_initiator,
+    };
+    if (is_vision_request) {
+      headers["Copilot-Vision-Request"] = is_vision_request.toString();
+    }
+    const res = await this.configuration.customFetch(api_url, {
+      method: "POST",
+      headers,
+      body: JSON.stringify(request),
+      signal: abortSignal,
+    });
+    if (!res.body) throw new Error('No response body available');
+    return parseChunkedStream(res.body, ResponseEvent);
+  }
+
+  /**
+   *
+   */
+}
