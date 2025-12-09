@@ -167,7 +167,7 @@ export const ToolCallChunk = z.object({
 });
 
 export const ResponseDelta = z.object({
-  content: z.string().optional(),
+  content: z.string().nullable(),
   role: Role.optional(),
   tool_calls: z.array(ToolCallChunk).default([]),
   reasoning_opaque: z.string().optional(),
@@ -188,7 +188,6 @@ export const Usage = z.object({
 });
 
 export const ResponseEvent = z.object({
-  type: z.string(),
   choices: z.array(ResponseChoice),
   id: z.string(),
   usage: Usage.optional(),
@@ -208,6 +207,20 @@ export const ApiToken = z.object({
   api_key: z.string(),
   expires_at: z.date(),
   api_endpoint: z.string(),
+});
+
+export const DeviceCodeResponse = z.object({
+  device_code: z.string(),
+  user_code: z.string(),
+  verification_uri: z.string(),
+  expires_in: z.int(),
+  interval: z.int(),
+});
+
+export const AccessTokenResponse = z.object({
+  access_token: z.string().optional(),
+  error: z.string().optional(),
+  error_description: z.string().optional(),
 });
 
 export const ModelSchema = z.object({

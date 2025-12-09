@@ -1,7 +1,9 @@
 import { z } from "zod/v4";
 import {
+  AccessTokenResponse,
   ApiToken,
   ApiTokenResponse,
+  DeviceCodeResponse,
   Model,
   ModelSchema,
   Request,
@@ -38,6 +40,16 @@ class CopilotChatConfiguration {
     }
   }
 
+  device_code_url(): string {
+    const domain = this.oauth_domain();
+    return `https://${domain}/login/device/code`;
+  }
+
+  access_token_url(): string {
+    const domain = this.oauth_domain();
+    return `https://${domain}/login/oauth/access_token`;
+  }
+
   chat_completions_url_from_endpoint(endpoint: string): string {
     return `${endpoint}/chat/completions`;
   }
@@ -70,6 +82,13 @@ class Copilot {
   api_token: z.infer<typeof ApiToken> | undefined;
   configuration: CopilotChatConfiguration = new CopilotChatConfiguration();
   models: z.infer<typeof Model>[] | undefined;
+
+  private static readonly CLIENT_ID = "Iv1.b507a08c87ecfe98";
+  private static readonly OAUTH_HEADERS = {
+    Accept: "application/json",
+    "Content-Type": "application/json",
+    "User-Agent": "GitHubCopilotChat/0.26.7",
+  };
 
   /**
    * Fetch models from Copilot, store available chat models in `this.models` and return them.
@@ -194,6 +213,60 @@ class Copilot {
   }
 
   /**
-   *
+   * Initiate OAuth device code flow. Returns device and user codes for authorization.
    */
+  async request_device_code() {
+    const device_code_url = this.configuration.device_code_url();
+    const res = await this.configuration.customFetch(device_code_url, {
+      method: "POST",
+      headers: Copilot.OAUTH_HEADERS,
+      body: JSON.stringify({
+        client_id: Copilot.CLIENT_ID,
+        scope: "read:user",
+      }),
+    });
+    return DeviceCodeResponse.parse(await res.json());
+  }
+
+  /**
+   * Poll for OAuth access token using device code. Returns token on success or status indicating pending/failed state.
+   */
+  async poll_access_token(device_code: string) {
+    const access_token_url = this.configuration.access_token_url();
+    const res = await this.configuration.customFetch(access_token_url, {
+      method: "POST",
+      headers: Copilot.OAUTH_HEADERS,
+      body: JSON.stringify({
+        client_id: Copilot.CLIENT_ID,
+        device_code,
+        grant_type: "urn:ietf:params:oauth:grant-type:device_code",
+      }),
+    });
+
+    if (!res.ok) {
+      return { status: "failed" as const };
+    }
+
+    const data = AccessTokenResponse.parse(await res.json());
+
+    if (data.access_token) {
+      this.oauth_token = data.access_token;
+      return {
+        status: "success" as const,
+        access_token: data.access_token,
+      };
+    }
+
+    if (data.error === "authorization_pending") {
+      return { status: "pending" as const };
+    }
+
+    if (data.error) {
+      return { status: "failed" as const };
+    }
+
+    return { status: "pending" as const };
+  }
 }
+
+export { Copilot, CopilotChatConfiguration };

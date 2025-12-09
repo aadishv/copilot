@@ -10,7 +10,6 @@
   },
   "dependencies": {
     "eventsource-parser": "^3.0.6",
-    "neverthrow": "^8.2.0",
     "zod": "^4.1.13"
   }
 }

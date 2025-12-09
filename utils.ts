@@ -11,15 +11,11 @@ export function parseChunkedStream<T extends z.ZodType>(
     .pipeThrough(
       new TransformStream<EventSourceMessage, z.infer<T>>({
         async transform({ data }, controller) {
-          if (data === 'DONE') return;
+          if (data === 'DONE' || data === '[DONE]') return;
 
-          const parsed = schema.safeParse(JSON.parse(data));
-          if (!parsed.success) {
-            controller.error(new Error(`Invalid SSE message: ${data}`));
-            return;
-          }
+          const parsed = schema.parse(JSON.parse(data));
 
-          controller.enqueue(parsed.data);
+          controller.enqueue(parsed);
         },
       })
     );
