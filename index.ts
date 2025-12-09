@@ -1,4 +1,4 @@
-import { z } from "zod/v4";
+import { z, ZodError } from "zod/v4";
 import {
   AccessTokenResponse,
   ApiToken,
@@ -8,9 +8,14 @@ import {
   ModelSchema,
   Request,
   ResponseEvent,
-} from "./types";
+} from "./types/completions";
+import {
+  Request as ResponsesRequest,
+  StreamEvent,
+  Response,
+} from "./types/responses";
 import { err, ResultAsync } from "neverthrow";
-import { parseChunkedStream } from "./utils";
+import { parseChunkStream } from "./utils";
 
 class CopilotChatConfiguration {
   readonly enterprise_uri: string | undefined = undefined;
@@ -174,45 +179,6 @@ class Copilot {
   }
 
   /**
-   * Stream a model using the /chat/completions endpoint.
-   */
-  async stream_completion(
-    request: z.infer<typeof Request>,
-    is_user_initiated: boolean,
-    abortSignal: AbortSignal | undefined = undefined,
-  ): Promise<ReadableStream<z.infer<typeof ResponseEvent>>> {
-    const api_token = await this.get_api_token();
-    const api_url = this.configuration.chat_completions_url_from_endpoint(api_token.api_endpoint);
-
-    const is_vision_request = request.messages.map(
-      message => {
-        const content = message.content;
-        if (typeof content === "string") return false;
-        return content.map(msg => msg.type === "image_url").includes(true);
-      }
-    ).includes(true);
-    const request_initiator = is_user_initiated ? "user" : "agent";
-    const headers: Record<string, string> = {
-      "Editor-Version": "Zed/0.216.0",
-      "Authorization": `Bearer ${api_token.api_key}`,
-      "Content-Type": "application/json",
-      "Copilot-Integration-Id": "vscode-chat",
-      "X-Initiator": request_initiator,
-    };
-    if (is_vision_request) {
-      headers["Copilot-Vision-Request"] = is_vision_request.toString();
-    }
-    const res = await this.configuration.customFetch(api_url, {
-      method: "POST",
-      headers,
-      body: JSON.stringify(request),
-      signal: abortSignal,
-    });
-    if (!res.body) throw new Error('No response body available');
-    return parseChunkedStream(res.body, ResponseEvent);
-  }
-
-  /**
    * Initiate OAuth device code flow. Returns device and user codes for authorization.
    */
   async request_device_code() {
@@ -266,6 +232,118 @@ class Copilot {
     }
 
     return { status: "pending" as const };
+  }
+
+  /**
+   * Stream a model using the /chat/completions endpoint.
+   */
+  async stream_completion(
+    request: z.infer<typeof Request>,
+    is_user_initiated: boolean,
+    abortSignal: AbortSignal | undefined = undefined,
+  ): Promise<ReadableStream<z.infer<typeof ResponseEvent>>> {
+    const api_token = await this.get_api_token();
+    const api_url = this.configuration.chat_completions_url_from_endpoint(
+      api_token.api_endpoint,
+    );
+
+    const is_vision_request = request.messages.some((message) => {
+      const content = message.content;
+      if (typeof content === "string") return false;
+      return content.some((msg) => msg.type === "image_url");
+    });
+    const request_initiator = is_user_initiated ? "user" : "agent";
+    const headers: Record<string, string> = {
+      "Editor-Version": "Zed/0.216.0",
+      Authorization: `Bearer ${api_token.api_key}`,
+      "Content-Type": "application/json",
+      "Copilot-Integration-Id": "vscode-chat",
+      "X-Initiator": request_initiator,
+    };
+    if (is_vision_request) {
+      headers["Copilot-Vision-Request"] = is_vision_request.toString();
+    }
+    const res = await this.configuration.customFetch(api_url, {
+      method: "POST",
+      headers,
+      body: JSON.stringify(request),
+      signal: abortSignal,
+    });
+    if (!res.ok) {
+      const body = await res.text();
+      throw new Error(`Failed to connect to API: ${res.status} ${body}`);
+    }
+    if (!res.body) throw new Error("No response body available");
+    return parseChunkStream(res.body, (text) => ResponseEvent.parse(JSON.parse(text)));
+  }
+
+  /**
+   * Stream a model using the /responses endpoint.
+   */
+  async stream_responses(
+    request: z.infer<typeof ResponsesRequest>,
+    is_user_initiated: boolean,
+    abortSignal: AbortSignal | undefined = undefined,
+  ): Promise<ReadableStream<z.infer<typeof StreamEvent>>> {
+    const api_token = await this.get_api_token();
+    const api_url = this.configuration.responses_url_from_endpoint(
+      api_token.api_endpoint,
+    );
+
+    const is_vision_request = request.input.some((item) => {
+      if (item.type === "message" && item.content) {
+        return item.content.some((part) => part.type === "input_image");
+      }
+      return false;
+    });
+
+    const request_initiator = is_user_initiated ? "user" : "agent";
+    const headers: Record<string, string> = {
+      "Editor-Version": "Zed/0.216.0",
+      Authorization: `Bearer ${api_token.api_key}`,
+      "Content-Type": "application/json",
+      "Copilot-Integration-Id": "vscode-chat",
+      "X-Initiator": request_initiator,
+    };
+
+    if (is_vision_request) {
+      headers["Copilot-Vision-Request"] = "true";
+    }
+
+    const res = await this.configuration.customFetch(api_url, {
+      method: "POST",
+      headers,
+      body: JSON.stringify(request),
+      signal: abortSignal,
+    });
+
+    if (!res.ok) {
+      const body = await res.text();
+      throw new Error(`Failed to connect to API: ${res.status} ${body}`);
+    }
+    if (!res.body) throw new Error("No response body available");
+    return parseChunkStream(res.body, (text) => {
+      // we should propagate JSON decoding errors so no need to try
+      const data = JSON.parse(text);
+      try {
+        return StreamEvent.parse(data);
+      } catch (error) {
+        if (error instanceof z.ZodError && error.issues.length === 1) {
+          const issue = error.issues[0]!;
+          if (
+            issue.code === "invalid_union" &&
+            issue.path.length === 1 &&
+            issue.path[0] == "type"
+          ) {
+            return {
+              ...data,
+              type: "unknown"
+            };
+          }
+        }
+        throw error;
+      }
+    });
   }
 }
 

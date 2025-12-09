@@ -2,7 +2,9 @@ import { z } from "zod/v4";
 
 export const ResponseIncludable = z.enum(["reasoning.encrypted_content"]);
 
-export const ResponseImageDetail = z.enum(["low", "high", "auto"]).default("auto");
+export const ResponseImageDetail = z
+  .enum(["low", "high", "auto"])
+  .default("auto");
 
 export const ItemStatus = z.enum(["in_progress", "completed", "incomplete"]);
 
@@ -134,9 +136,9 @@ export const Request = z.object({
 });
 
 export const ResponseUsage = z.object({
-  input_tokens: z.bigint().nonnegative().optional(),
-  output_tokens: z.bigint().nonnegative().optional(),
-  total_tokens: z.bigint().nonnegative().optional(),
+  input_tokens: z.int().nonnegative().optional(),
+  output_tokens: z.int().nonnegative().optional(),
+  total_tokens: z.int().nonnegative().optional(),
 });
 
 export const IncompleteDetails = z.object({
@@ -149,51 +151,56 @@ export const ResponseError = z.object({
 });
 
 export const Response = z.object({
-  id: z.string().optional(),
-  status: z.string().optional(),
-  usage: ResponseUsage.optional(),
+  id: z.string().nullable(),
+  status: z.string().nullable(),
+  usage: ResponseUsage.nullable(),
   output: z.array(ResponseOutputItem).default([]),
-  incomplete_details: IncompleteDetails.optional(),
-  error: ResponseError.optional(),
+  incomplete_details: IncompleteDetails.nullable(),
+  error: ResponseError.nullable(),
 });
 
-export const StreamEvent = z.discriminatedUnion("type", [
-  z.object({
-    type: z.literal("error"),
-    error: ResponseError,
-  }),
-  z.object({
-    type: z.literal("response.created"),
-    response: Response,
-  }),
-  z.object({
-    type: z.literal("response.output_item.added"),
-    output_index: z.number().int().nonnegative(),
-    sequence_number: z.bigint().nonnegative().optional(),
-    item: ResponseOutputItem,
-  }),
-  z.object({
-    type: z.literal("response.output_text.delta"),
-    item_id: z.string(),
-    output_index: z.number().int().nonnegative(),
-    delta: z.string(),
-  }),
-  z.object({
-    type: z.literal("response.output_item.done"),
-    output_index: z.number().int().nonnegative(),
-    sequence_number: z.bigint().nonnegative().optional(),
-    item: ResponseOutputItem,
-  }),
-  z.object({
-    type: z.literal("response.incomplete"),
-    response: Response,
-  }),
-  z.object({
-    type: z.literal("response.completed"),
-    response: Response,
-  }),
-  z.object({
-    type: z.literal("response.failed"),
-    response: Response,
-  }),
+export const StreamEvent = z.union([
+  z.discriminatedUnion("type", [
+    z.object({
+      type: z.literal("error"),
+      error: ResponseError,
+    }),
+    z.object({
+      type: z.literal("response.created"),
+      response: Response,
+    }),
+    z.object({
+      type: z.literal("response.output_item.added"),
+      output_index: z.number().int().nonnegative(),
+      sequence_number: z.int().nonnegative().optional(),
+      item: ResponseOutputItem,
+    }),
+    z.object({
+      type: z.literal("response.output_text.delta"),
+      item_id: z.string(),
+      output_index: z.number().int().nonnegative(),
+      delta: z.string(),
+    }),
+    z.object({
+      type: z.literal("response.output_item.done"),
+      output_index: z.number().int().nonnegative(),
+      sequence_number: z.int().nonnegative().optional(),
+      item: ResponseOutputItem,
+    }),
+    z.object({
+      type: z.literal("response.incomplete"),
+      response: Response,
+    }),
+    z.object({
+      type: z.literal("response.completed"),
+      response: Response,
+    }),
+    z.object({
+      type: z.literal("response.failed"),
+      response: Response,
+    }),
+    z.looseObject({
+      type: z.literal("unknown"),
+    })
+  ]),
 ]);
