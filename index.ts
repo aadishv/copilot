@@ -14,6 +14,11 @@ import {
   StreamEvent,
   Response,
 } from "./types/responses";
+import {
+  CopilotUsageResponse,
+  QuotaInfo,
+  UsageInfo,
+} from "./types/usage";
 import { err, ResultAsync } from "neverthrow";
 import { parseChunkStream } from "./utils";
 
@@ -65,6 +70,15 @@ class CopilotChatConfiguration {
 
   models_url_from_endpoint(endpoint: string): string {
     return `${endpoint}/models`;
+  }
+
+  user_url(): string {
+    if (this.enterprise_uri) {
+      const domain = CopilotChatConfiguration.parse_domain(this.enterprise_uri);
+      return `https://api.${domain}/copilot_internal/user`;
+    } else {
+      return "https://api.github.com/copilot_internal/user";
+    }
   }
 
   private static parse_domain(enterprise_uri: string): string {
@@ -345,6 +359,76 @@ class Copilot {
       }
     });
   }
+
+  /**
+   * Get raw usage information from the /copilot_internal/user endpoint.
+   * Returns quota snapshots for chat, completions, and premium interactions.
+   */
+  async get_usage_raw(): Promise<z.infer<typeof CopilotUsageResponse>> {
+    if (!this.oauth_token) {
+      throw new Error("OAuth token is required to fetch usage information");
+    }
+
+    const user_url = this.configuration.user_url();
+    const res = await this.configuration.customFetch(user_url, {
+      method: "GET",
+      headers: {
+        Authorization: `token ${this.oauth_token}`,
+        Accept: "application/json",
+        "X-GitHub-Api-Version": "2025-04-01",
+      },
+    });
+
+    if (!res.ok) {
+      const body = await res.text();
+      throw new Error(`Failed to fetch usage information: ${res.status} ${body}`);
+    }
+
+    return CopilotUsageResponse.parse(await res.json());
+  }
+
+  /**
+   * Get processed usage information with computed fields.
+   * Converts raw quota data into a more usable format with used counts and dates.
+   */
+  async get_usage(): Promise<z.infer<typeof UsageInfo>> {
+    const raw = await this.get_usage_raw();
+    const reset_date = new Date(raw.quota_reset_date);
+
+    const process_quota = (snapshot: z.infer<typeof CopilotUsageResponse>["quota_snapshots"]["chat"]): z.infer<typeof QuotaInfo> => {
+      const used = Math.max(0, snapshot.entitlement * (1 - snapshot.percent_remaining / 100));
+      return {
+        quota: snapshot.entitlement,
+        used,
+        unlimited: snapshot.unlimited,
+        overage_used: snapshot.overage_count,
+        overage_enabled: snapshot.overage_permitted,
+        percent_remaining: snapshot.percent_remaining,
+        reset_date,
+      };
+    };
+
+    return {
+      copilot_plan: raw.copilot_plan,
+      chat_enabled: raw.chat_enabled,
+      quota_reset_date: reset_date,
+      chat: process_quota(raw.quota_snapshots.chat),
+      completions: process_quota(raw.quota_snapshots.completions),
+      premium_interactions: process_quota(raw.quota_snapshots.premium_interactions),
+    };
+  }
+
+  /**
+   * Check if the user's premium interactions quota is exhausted.
+   */
+  async is_premium_quota_exhausted(): Promise<boolean> {
+    const usage = await this.get_usage();
+    if (usage.premium_interactions.unlimited) {
+      return false;
+    }
+    return usage.premium_interactions.percent_remaining <= 0 && !usage.premium_interactions.overage_enabled;
+  }
 }
 
 export { Copilot, CopilotChatConfiguration };
+export { CopilotUsageResponse, QuotaDetail, QuotaSnapshots, QuotaInfo, UsageInfo, OrganizationInfo } from "./types/usage";
